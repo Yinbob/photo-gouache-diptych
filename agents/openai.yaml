@@ -1,0 +1,4 @@
+interface:
+  display_name: "旅行画册 · 摄影与干笔水粉"
+  short_description: "将原片与居中水粉小画组合成旅行画册，在手撕纸边别一枚金边珐琅徽章"
+  default_prompt: "用 $photo-gouache-diptych 把这张照片做成 3:4 旅行画册，上半幅保留原片，下半幅为居中干笔水粉小画、英文题字和三枚色样，在左侧自然撕纸交界处别一枚取自原片的金边珐琅徽章。"
