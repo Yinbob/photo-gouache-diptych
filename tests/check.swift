@@ -31,3 +31,37 @@ for i in current.indices where old[i] != current[i] {
 }
 precondition(changed > 0, "Extra fibres missing")
 print("PASS • Same seed replayed. Extra fibres changed \(changed) pixels within the seam.")
+
+// Validate against the actual paper boundary in the undisturbed lighthouse sample.
+let bare = decode("bare")
+func verifyPostmark(_ page: [UInt32], center: Double) {
+    var onPhoto = 0, onPaper = 0
+    var left = width, right = 0, top = height, bottom = 0
+    for i in page.indices where bare[i] != page[i] {
+        let x = i % width, y = i / width
+        precondition(abs(Double(x) / Double(width) - center) < 0.074)
+        precondition(abs(y - height / 2) < Int(Double(width) * 0.11))
+        left = min(left, x)
+        right = max(right, x)
+        top = min(top, y)
+        bottom = max(bottom, y)
+        let rgb = bare[i]
+        let brightness = Int(rgb & 255) + Int((rgb >> 8) & 255) + Int((rgb >> 16) & 255)
+        if brightness < 490 { onPhoto += 1 }
+        if brightness > 660 { onPaper += 1 }
+    }
+    precondition(onPhoto > 500 && onPaper > 500, "Stamp must touch both surfaces")
+    precondition(abs((right - left) - (bottom - top)) < 4, "Stamp is not circular")
+    let x = Int(Double(width) * center)
+    let seam = (height / 2 - 64 ... height / 2).first { row in
+        let pixel = bare[row * width + x]
+        return Int(pixel & 255) + Int((pixel >> 8) & 255) + Int((pixel >> 16) & 255) > 660
+    }!
+    precondition(abs((bottom + top) / 2 - seam) < 16, "Stamp missed the torn seam")
+}
+verifyPostmark(current, center: 0.87)
+let dated = decode("dated")
+precondition(dated != current)
+verifyPostmark(dated, center: 0.87)
+verifyPostmark(decode("moved"), center: 0.70)
+print("PASS • Postmark is round, crosses the tear and leaves all other pixels intact.")

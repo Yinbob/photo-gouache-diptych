@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 
@@ -12,6 +13,10 @@ let usage = """
       swift scripts/compose.swift PHOTO PANEL OUTPUT_STEM [X_ANCHOR Y_ANCHOR] --plain
       swift scripts/compose.swift PHOTO PANEL OUTPUT_STEM [X_ANCHOR Y_ANCHOR] --pin PIN.png [options]
 
+      --no-postmark       Omit the default blue-black stamp on the right seam
+      --postmark-place S  Short place name in the upper arc (up to 32 characters)
+      --postmark-date S   Center label (up to 16 characters). Omit for postal waves
+      --postmark-x 0.87   Stamp center / page width, 0.68–0.91
       --angle 7           Counterclockwise degrees, ±5 to ±10
       --pin-width 0.11    Visible width / page width, 0.10–0.12
       --pin-x 0.135       Pin center / page width, 0.08–0.35
@@ -29,6 +34,11 @@ let hasOptions = args.contains { $0.hasPrefix("--") && $0 != "--plain" }
 var fiberDensity = 1.25
 var pinPath: String? = nil
 var plain = false
+var noPostmark = false
+var postmarkPlace: String?
+var postmarkDate: String?
+var postmarkX = 0.87
+var customStamp = false
 var tearSeed: UInt64? = nil
 var tearDepth = 0.034
 var angle = 7.0
@@ -36,12 +46,26 @@ var pinWidth = 0.11
 var pinX = 0.135
 while let i = args.firstIndex(where: { $0.hasPrefix("--") }) {
     let key = args.remove(at: i)
+    if key == "--no-postmark" {
+        noPostmark = true
+        continue
+    }
     if key == "--plain" {
         plain = true
         continue
     }
     guard i < args.count else { stop(usage) }
     let value = args.remove(at: i)
+    if key == "--postmark-place" || key == "--postmark-date" {
+        let label = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = key == "--postmark-date" ? 16 : 32
+        guard !label.isEmpty, label.count <= limit, !label.hasPrefix("--"),
+            label.rangeOfCharacter(from: .controlCharacters) == nil
+        else { stop("Use a single line of 1–\(limit) characters for " + key) }
+        if key == "--postmark-place" { postmarkPlace = label } else { postmarkDate = label }
+        customStamp = true
+        continue
+    }
     if key == "--pin" {
         pinPath = value
         continue
@@ -60,6 +84,9 @@ while let i = args.firstIndex(where: { $0.hasPrefix("--") }) {
     }
     guard let n = Double(value) else { stop(usage) }
     switch key {
+    case "--postmark-x" where (0.68...0.91).contains(n):
+        postmarkX = n
+        customStamp = true
     case "--fray":
         guard (0...2).contains(n) else { stop("Use --fray in 0–2") }
         fiberDensity = n
@@ -73,6 +100,7 @@ guard
     (args.count == 1 && !hasOptions && !plain)
         || (!plain || !hasOptions) && ([3, 5].contains(args.count) && (plain != (pinPath != nil)))
 else { stop(usage) }
+guard !(noPostmark && customStamp) else { stop("Remove stamp options when using --no-postmark") }
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 // MARK: - Input, orientation and crop
 func read(_ path: String, report: Bool = false) -> CGImage {
@@ -395,9 +423,160 @@ func addFibers(_ c: CGContext, _ paperTear: Tear, seed: UInt64) {
     c.restoreGState()
 }
 
+// MARK: - Worn postal ink
+// Draw a white impression on black in a 1000-unit local coordinate system.
+// Hairline gaps and patches of uneven pressure are applied to this mask only.
+func postalMask(side: Int, seed: UInt64) -> CGImage {
+    guard
+        let ink = CGContext(
+            data: nil, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    else { stop("Cannot allocate the postmark mask") }
+    var texture = Pulp(seed: seed ^ 0x7B93_E126_D404)
+    ink.setFillColor(gray: 0, alpha: 1)
+    ink.fill(CGRect(x: 0, y: 0, width: side, height: side))
+    ink.translateBy(x: Double(side) / 2, y: Double(side) / 2)
+    ink.scaleBy(x: Double(side) / 1000, y: Double(side) / 1000)
+    ink.rotate(by: texture.range(8, 15) * .pi / 180)
+    ink.setFillColor(gray: 1, alpha: 1)
+    ink.setStrokeColor(gray: 1, alpha: 1)
+    func ring(_ radius: Double, _ weight: Double) {
+        ink.setLineWidth(weight)
+        ink.strokeEllipse(in: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius))
+    }
+    ring(481, 14)
+    ring(458, 5)
+    ring(335, 9)
+
+    // Core Text supplies font fallback for place names written in other scripts.
+    func line(_ text: String, size: Double, face: String) -> CTLine {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .init(kCTFontAttributeName as String): CTFontCreateWithName(face as CFString, size, nil),
+            .init(kCTForegroundColorFromContextAttributeName as String): true,
+        ]
+        return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+    }
+    func width(_ l: CTLine) -> Double { CTLineGetTypographicBounds(l, nil, nil, nil) }
+    func arc(_ text: String, upper: Bool) {
+        let chars = text.map { line(String($0), size: 100, face: "HelveticaNeue-CondensedBold") }
+        let tracking = 17.0
+        let extent = chars.map { width($0) + tracking }.reduce(0, +) - tracking
+        let radius = 394.0
+        let factor = min(1.0, radius * 2.61 / max(1, extent))
+        var cursor = -extent / 2
+        for glyph in chars {
+            let length = width(glyph)
+            let theta = (cursor + length / 2) * factor / radius
+            ink.saveGState()
+            ink.rotate(by: upper ? -theta : theta)
+            ink.translateBy(x: 0, y: (upper ? radius : -radius) - 35 * factor)
+            ink.scaleBy(x: factor, y: factor)
+            ink.textMatrix = .identity
+            ink.textPosition = CGPoint(x: -length / 2, y: 0)
+            CTLineDraw(glyph, ink)
+            ink.restoreGState()
+            cursor += length + tracking
+        }
+    }
+    arc(postmarkPlace ?? "TRAVEL", upper: true)
+    arc(postmarkPlace == nil ? "POST" : "TRAVEL POST", upper: false)
+    // Keep the lettering a little below the rough edge while centering the rings on it.
+    let offset = postmarkDate == nil ? 0.0 : -76.0
+    for sign in [-1.0, 1.0] {
+        ink.fillEllipse(in: CGRect(x: sign * 394 - 17, y: -17, width: 34, height: 34))
+        ink.setLineWidth(10)
+        let y = offset + sign * 97
+        let extent = sqrt(335 * 335 - y * y)
+        ink.move(to: CGPoint(x: -extent, y: y))
+        ink.addLine(to: CGPoint(x: extent, y: y))
+        ink.strokePath()
+    }
+    for i in 0..<10 {
+        let r = i % 2 == 0 ? 49.0 : 20.0
+        let angle = Double(i) * .pi / 5
+        let pt = CGPoint(x: sin(angle) * r, y: 218 + offset * 0.5 + cos(angle) * r)
+        if i == 0 { ink.move(to: pt) } else { ink.addLine(to: pt) }
+    }
+    ink.closePath()
+    ink.fillPath()
+    ink.fillEllipse(in: CGRect(x: -13, y: -225 + offset * 0.5, width: 26, height: 26))
+    if let date = postmarkDate {
+        let label = line(date, size: 100, face: "Courier-Bold")
+        let scale = min(1, 558 / max(1, width(label)))
+        ink.saveGState()
+        ink.translateBy(x: 0, y: offset)
+        ink.scaleBy(x: scale, y: scale)
+        ink.textMatrix = .identity
+        ink.textPosition = CGPoint(x: -width(label) / 2, y: -29)
+        CTLineDraw(label, ink)
+        ink.restoreGState()
+    } else {
+        // Unknown dates stay unknown. Use undated postal waves instead.
+        for y in [-40.0, 0, 40.0] {
+            for step in 0...120 {
+                let x = Double(step) * 4 - 240
+                let pt = CGPoint(x: x, y: y + sin(x * .pi / 120) * 13)
+                if step == 0 { ink.move(to: pt) } else { ink.addLine(to: pt) }
+            }
+            ink.strokePath()
+        }
+    }
+    ink.flush()
+    let pixels = ink.data!.assumingMemoryBound(to: UInt8.self)
+    // Overlapping grain scales let short dry skips sit inside longer faded arcs.
+    func field(_ count: Int) -> [Double] {
+        (0..<(count * count)).map { _ in texture.range(-1, 1) }
+    }
+    let pressure = field(9)
+    let wear = field(58)
+    let grain = field(208)
+    func sample(_ values: [Double], _ n: Int, _ x: Int, _ y: Int) -> Double {
+        let u = Double(x * (n - 1)) / Double(side)
+        let v = Double(y * (n - 1)) / Double(side)
+        let i = Int(v) * n + Int(u)
+        let fx = u - floor(u)
+        let fy = v - floor(v)
+        let a = values[i] * (1 - fx) + values[i + 1] * fx
+        let b = values[i + n] * (1 - fx) + values[i + n + 1] * fx
+        return a * (1 - fy) + b * fy
+    }
+    for k in 0..<(side * side) where pixels[k] > 0 {
+        let x = k % side
+        let y = k / side
+        let p = sample(pressure, 9, x, y)
+        let q = sample(wear, 58, x, y)
+        let tooth = sample(grain, 208, x, y)
+        let load = 0.94 + 0.32 * p + 0.34 * q + 0.66 * tooth + texture.range(-0.56, 0.56)
+        let coverage = load < 0.43 ? 0 : min(1, load)
+        pixels[k] = UInt8((Double(pixels[k]) * coverage).rounded())
+    }
+    guard let mask = ink.makeImage() else { stop("Cannot render the postmark") }
+    return mask
+}
+
+func stamp(_ c: CGContext, edge: [Double], seed: UInt64) -> CGRect {
+    guard !noPostmark else { return .null }
+    let center = Double(w) * postmarkX
+    let diameter = Double(w) * 0.145
+    let radius = Int(diameter * 0.13)
+    let local = edge[(Int(center) - radius)...(Int(center) + radius)]
+    let seam = Double(h) + local.reduce(0, +) / Double(local.count)
+    let box = CGRect(x: center - diameter / 2, y: seam - diameter / 2, width: diameter, height: diameter)
+    let mask = postalMask(side: max(640, Int(ceil(diameter))), seed: seed)
+    c.saveGState()
+    c.clip(to: box, mask: mask)
+    c.setBlendMode(.multiply)
+    c.setFillColor(red: 0.065, green: 0.175, blue: 0.27, alpha: 0.82)
+    c.fill(box)
+    c.restoreGState()
+    print("Postmark bounds (bottom origin)", box, "local seam", seam)
+    return box
+}
+
 // Let the very same paper show through. The torn top ply, exposed pulp and
 // occasional second lip separate and rejoin rather than tracing parallel lines.
-func mount(_ c: CGContext, _ pin: CGImage) -> (Int, CGRect) {
+func mount(_ c: CGContext, _ pin: CGImage) -> (Int, CGRect, CGRect) {
     let W = Double(w)
     let H = Double(h)
     let seed = tearSeed ?? photoSeed(args[0])
@@ -456,12 +635,13 @@ func mount(_ c: CGContext, _ pin: CGImage) -> (Int, CGRect) {
     c.draw(pin, in: rect)
     c.restoreGState()
     print("Pin width/angle", pinWidth * 100, angle, "bounds (bottom origin)", rect, "local seam", seam)
-    return (Int(ceil(edge.max()! + 0.007 * W)) + 2, shadow)
+    let impression = stamp(c, edge: edge, seed: seed)
+    return (Int(ceil(edge.max()! + 0.007 * W)) + 2, shadow, impression)
 }
 let badge = pinPath.map { enamel(read($0), degrees: angle) }
 
 // MARK: - Output and verification
-func render() -> (CGImage, Int, CGRect) {
+func render() -> (CGImage, Int, CGRect, CGRect) {
     let width = w
     let height = h
     let c = canvas(w, 2 * h, space)
@@ -474,11 +654,11 @@ func render() -> (CGImage, Int, CGRect) {
     c.clip(to: r)
     c.draw(panel, in: CGRect(x: r.midX - pw / 2, y: r.midY - ph / 2, width: pw, height: ph))
     c.restoreGState()
-    let (band, shadow) = badge.map { mount(c, $0) } ?? (0, CGRect.null)
+    let (band, shadow, impression) = badge.map { mount(c, $0) } ?? (0, CGRect.null, CGRect.null)
     guard let page = c.makeImage() else { stop("Cannot render page") }
-    return (page, band, shadow)
+    return (page, band, shadow, impression)
 }
-let (master, band, shadow) = render()
+let (master, band, shadow, impression) = render()
 func save(_ n: Int, _ width: Int) {
     let height = width / 3 * 2
     let r = CGRect(x: 0, y: 0, width: width, height: height)
@@ -520,10 +700,14 @@ func save(_ n: Int, _ width: Int) {
         var changed = 0
         for i in 0..<(w * max(0, h - band)) where ((a[i] ^ b[i]) & 0xffffff) != 0 {
             let point = CGPoint(x: Double(i % w) + 0.5, y: Double(2 * h - i / w) - 0.5)
-            if !shadow.insetBy(dx: -1, dy: -1).contains(point) { changed += 1 }
+            if !shadow.insetBy(dx: -1, dy: -1).contains(point)
+                && !impression.insetBy(dx: -1, dy: -1).contains(point)
+            {
+                changed += 1
+            }
         }
         print("Excluded seam band in px and pin shadow bounds", band, shadow)
-        print("PNG photo RGB mismatches outside seam and pin", changed)
+        print("PNG photo RGB mismatches outside seam, pin and postmark", changed)
         guard changed == 0 else { stop("Check color management") }
     }
     print(paths[n].path, width, 2 * height)

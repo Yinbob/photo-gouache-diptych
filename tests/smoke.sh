@@ -19,7 +19,7 @@ compose() {
     local name=$1
     shift
     "$app" "$photo" "$panel" "$work/$name" "$@" >"$work/$name.log"
-    grep -q 'PNG photo RGB mismatches outside seam and pin 0$' "$work/$name.log"
+    grep -q 'PNG photo RGB mismatches outside seam, pin and postmark 0$' "$work/$name.log"
     for suffix in .jpg .png -preview.jpg; do
         test -s "$work/$name$suffix"
     done
@@ -32,6 +32,13 @@ test -n "$seed"
 compose replay 0.5 0.5 --pin "$pin" --tear-seed "$seed" --fray 1.25
 compose classic --pin "$pin" --tear-seed "$seed" --fray 1
 compose flat --plain
+compose bare --pin "$pin" --no-postmark
+compose dated --pin "$pin" --postmark-place "NORTH POINT" --postmark-date "08 JUN 2025"
+compose moved --pin "$pin" --postmark-place "北京" --postmark-x 0.70
+expect_error "$photo" "$panel" "$work/reject" --pin "$pin" --postmark-x 0.95
+expect_error "$photo" "$panel" "$work/reject" --pin "$pin" --postmark-date ""
+expect_error "$photo" "$panel" "$work/reject" --pin "$pin" --no-postmark --postmark-place "TEST"
+expect_error "$photo" "$panel" "$work/reject" --plain --postmark-place "TEST"
 compose different --pin "$pin" --angle -8 --tear-seed 73 --tear-depth 0.015 --fray 0
 expect_error "$photo" "$panel" "$work/sample" --plain
 expect_error "$photo" "$panel" "$work/reject" --pin "$pin" --fray 2.01
